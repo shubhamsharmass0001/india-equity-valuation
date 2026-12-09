@@ -1,0 +1,38 @@
+# Generated output packages
+*.pdf
+*.xlsx
+/output/
+/reports/
+/tmp/
+
+# Runtime caches (Screener.in / yfinance responses)
+/cache/
+
+# Python bytecode & environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+.venv/
+.pytest_cache/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Private credentials
+.env
+.env.*
+*.key
+*.pem
+credentials.json
+
+# Packaging
+/build/
+/dist/
+*.egg-info/
