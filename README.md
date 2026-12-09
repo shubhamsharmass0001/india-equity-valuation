@@ -67,6 +67,8 @@ flowchart LR
     D --> E["Excel model, PDF report, summary.json"]
 ```
 
+For full system and module diagrams, see [Architecture: High-Level and Low-Level Design](#architecture-high-level-and-low-level-design).
+
 **Step 1: draft run.** The engine downloads the company's Screener.in page and yfinance prices, then:
 
 * checks the reported data. A run that fails validation stops with exit code 4 instead of filling gaps.
@@ -833,6 +835,197 @@ engine into a failure instead of a skip, and fails on any unexpected skipped tes
 `python scripts/compare_workbooks.py generate DIR` builds the fixture workbooks and `... compare DIR1 DIR2`
 compares two sets cell by cell (formulas, formats, styles, validations, protection, print setup, charts, names
 and the raw file parts); use it before and after any refactor of `equity_agent/excel/`.
+
+## Architecture: High-Level and Low-Level Design
+
+### High-Level Design (HLD)
+
+The system separates **deterministic financial modelling** (Python engine, zero LLM calls) from **qualitative research and commentary** (host AI agent), connected through versioned JSON contracts (`research_pack.json`, `narrative.json`, `analyst_inputs.json`).
+
+```mermaid
+flowchart TB
+    subgraph Entry["1. Entry Interfaces"]
+        CLI["CLI: generate_equity_report.py / equity-agent"]
+        BatchCLI["Coverage & Sector CLI: --tickers, --watchlist, --it-sector"]
+        MCPClient["MCP Clients: Claude Code, Cursor, Hermes"]
+    end
+
+    subgraph Server["2. Tool Server (Optional MCP over HTTP)"]
+        Auth["server/http.py: BearerAuth & Per-Token Workspace"]
+        FastMCP["server/app.py: FastMCP /mcp & GET /files/..."]
+        Service["server/service.py & jobs.py: 8 Tools + Disk Queue"]
+    end
+
+    subgraph Sources["3. External Data & Config"]
+        Screener["Screener.in: Financials, Schedules, Peers, Docs"]
+        YFinance["yfinance: Daily Prices, Beta, Consensus"]
+        XBRL["NSE / BSE Archives: Results & Shareholding XBRL"]
+        Cache["Local 24h Cache & config/market.json"]
+    end
+
+    subgraph Engine["4. Core Deterministic Engine (equity_agent/pipeline.py)"]
+        Router{"Screener Layout & Classification"}
+        Reject["Exit Code 3: Insurers, Holdings, Brokers, AMCs"]
+        Industrial["Industrial Engine: 3-Statement + 3-Stage DCF / P/E / EV-EBITDA / SOTP"]
+        Lender["Lender Engine (bank/): Assets + Residual Income / P/B / P/E / Bank SOTP"]
+    end
+
+    subgraph AgentLoop["5. Host AI Agent (Between Step 1 & Step 2)"]
+        Pack["Reads {SYMBOL}_research_pack.json & optional .draft.json"]
+        WriteJSON["Writes {SYMBOL}_narrative.json & optional _analyst_inputs.json"]
+    end
+
+    subgraph Outputs["6. Output Artifacts"]
+        Excel["{SYMBOL}_Financial_Model.xlsx (openpyxl + LibreOffice recalc)"]
+        PDF["{SYMBOL}_Equity_Research_Report.pdf (ReportLab + Matplotlib)"]
+        JSONOut["{SYMBOL}_summary.json & output/history/{SYMBOL}.jsonl"]
+        CovOut["Coverage Outputs: coverage.json, coverage.xlsx, coverage.pdf"]
+    end
+
+    CLI --> Router
+    BatchCLI --> Router
+    MCPClient --> Auth --> FastMCP --> Service --> Router
+
+    Screener --> Cache
+    YFinance --> Cache
+    XBRL --> Cache
+    Cache --> Router
+
+    Router -->|"Insurer / Investment / Holding"| Reject
+    Router -->|"Non-Financial"| Industrial
+    Router -->|"Bank / NBFC"| Lender
+
+    Industrial -->|"Step 1 Draft"| Pack
+    Lender -->|"Step 1 Draft"| Pack
+    Pack --> WriteJSON
+    WriteJSON -->|"Step 2 --render (frozen_cache=True)"| Router
+
+    Industrial --> Excel
+    Industrial --> PDF
+    Industrial --> JSONOut
+    Lender --> Excel
+    Lender --> PDF
+    Lender --> JSONOut
+    BatchCLI --> CovOut
+```
+
+### Low-Level Design (LLD): Module & Data Pipeline
+
+Inside `equity_agent/`, `pipeline.analyse` and `bank.pipeline.analyse_lender` build immutable `RunResult` or `LenderResult` objects before handing them to `pipeline.write_outputs` and the workbook/PDF packages.
+
+```mermaid
+flowchart TD
+    subgraph Dispatch["Entry & Batch Orchestration"]
+        CLI["cli.py: main, _run_single, _run_coverage, _run_it_sector"]
+        Batch["batch.py: run_batch & results_day.py: check"]
+        MCP["server/service.py: ToolService (8 tools)"]
+    end
+
+    subgraph Ingest["Ingestion, Filings & Market Snapshot"]
+        SC["screener_client.py: ScreenerClient.fetch_company"]
+        Filings["documents.py & filings.py: FilingStore, segment_history"]
+        Peers["peers.py: get_peers & Tukey trim"]
+        Mkt["market_data.py: fetch_market_data, build_snapshot, apply_snapshot"]
+    end
+
+    subgraph IndPath["Industrial Modelling Path (pipeline.analyse)"]
+        Fin["financials.py: build_financials"]
+        Drv["drivers.py: build_drivers"]
+        AI["analyst_inputs.py: load_analyst_inputs & apply"]
+        Rev["revenue_build.py: build_revenue, link_sotp, apply_build"]
+        Mod["model_engine.py: run_forecast (Base / Bull / Bear)"]
+        Val["valuation.py: compute_valuation (DCF, P/E, EV/EBITDA, SOTP)"]
+        Tech["technicals.py: compute_technicals"]
+        Chk["checks.py: run_checks (Model + Company Flags)"]
+        Ext["consensus.py & monte_carlo.py & brand.py & draft_inputs.py"]
+        RR["RunResult dataclass"]
+    end
+
+    subgraph BankPath["Lender Modelling Path (bank/pipeline.py)"]
+        BData["bank/data.py: fetch_lender (Consolidated + Standalone)"]
+        BFin["bank/financials.py: build_bank_financials"]
+        BBuild["bank/build.py: detect_group, load_lender_inputs"]
+        BDrv["bank/drivers.py & bank/forecast.py"]
+        BVal["bank/valuation.py & bank/checks.py"]
+        LR["LenderResult dataclass"]
+    end
+
+    subgraph Writers["Output Writers (pipeline.write_outputs)"]
+        Hist["history.py & guidance_score.py"]
+        XlsxInd["excel/workbook.py: build_workbook + dashboard.py"]
+        XlsxBank["excel/bank_workbook.py: build_lender_workbook"]
+        Recalc["excel/workbook.py: store_cached_values (LibreOffice)"]
+        PdfInd["pdf_report.py / report/builder.py: write_report"]
+        PdfBank["report/bank_builder.py & report/charts.py"]
+        PackSum["research_pack.py & pipeline.write_summary"]
+        CovTab["coverage.py: write_coverage_tables"]
+    end
+
+    CLI --> SC
+    Batch --> CLI
+    MCP --> SC
+
+    SC -->|"Non-Financial"| Fin
+    SC -->|"Bank / NBFC"| BData
+    SC --> Filings
+    SC --> Peers
+    Mkt --> Val
+    Mkt --> BVal
+
+    Fin --> Drv --> AI --> Rev --> Mod --> Val --> Tech --> Chk --> Ext --> RR
+    BData --> BFin --> BBuild --> BDrv --> BVal --> LR
+
+    RR --> Hist
+    RR --> XlsxInd --> Recalc
+    RR --> PdfInd
+    RR --> PackSum
+
+    LR --> Hist
+    LR --> XlsxBank --> Recalc
+    LR --> PdfBank
+    LR --> PackSum
+
+    Batch --> CovTab
+```
+
+### Low-Level Design (LLD): Two-Step Research & Render Sequence
+
+Both the CLI (`--ticker` then `--render`) and the MCP server (`start_draft` then `start_render`) follow the same frozen-cache contract so numbers never drift between the draft and the final report.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Agent as Host AI Agent or User
+    participant Front as CLI or MCP Server
+    participant Cache as Cache & Workspace Disk
+    participant Pipe as pipeline.analyse / analyse_lender
+    participant Out as Excel, PDF & JSON Writers
+
+    Note over Agent,Out: Step 1 - Draft Run
+    Agent->>Front: Run --ticker TCS (or MCP start_draft)
+    Front->>Pipe: analyse("TCS", ttl=24h)
+    Pipe->>Cache: Fetch Screener, yfinance, XBRL (or reuse <24h cache)
+    Pipe-->>Front: RunResult or LenderResult (narrative=None)
+    Front->>Out: write_outputs(res)
+    Out->>Cache: Save draft PDF, Excel, summary.json, research_pack.json, optional .draft.json
+    Front-->>Agent: Job done / research_pack ready
+
+    Note over Agent,Out: Between Steps - Research & Validation
+    Agent->>Cache: Read research_pack.json (numbers, tokens, high flags, schemas)
+    Agent->>Agent: Research primary filings, transcripts, annual reports
+    Agent->>Front: Write narrative.json + optional analyst_inputs.json (or call validate_inputs)
+    Front->>Pipe: Validate tokens, citations, schemas & model reconciliation
+    Front-->>Agent: Validation status & lint results
+
+    Note over Agent,Out: Step 2 - Final Render
+    Agent->>Front: Run --ticker TCS --render (or MCP start_render)
+    Front->>Pipe: analyse("TCS", frozen_cache=True, analyst_inputs_path=...)
+    Pipe->>Cache: Reload exact cached market/Screener snapshot
+    Pipe-->>Front: Result with analyst overrides & narrative attached
+    Front->>Out: write_outputs(res)
+    Out->>Cache: Write final Excel, unwatermarked PDF, summary.json & append history/TCS.jsonl
+    Front-->>Agent: Final report paths & summary.json (or GET /files/TCS/pdf)
+```
 
 ## Project layout
 

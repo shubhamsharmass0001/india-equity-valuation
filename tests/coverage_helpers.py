@@ -80,7 +80,7 @@ def rejected_cache() -> Path:
     import tempfile
 
     if not _REJECTED_CACHE:
-        root = Path(tempfile.mkdtemp(prefix="equity-agent-fixtures-"))
+        root = Path(tempfile.mkdtemp(prefix="equity-agent-fixtures-")).resolve()
         atexit.register(shutil.rmtree, root, True)
         for src in sorted(FIXTURES.iterdir()):
             if src.is_dir() and src.name != "HDFCBANK":

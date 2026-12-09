@@ -283,7 +283,7 @@ def test_cli_ticker_level_retry_with_an_injected_network_error(tmp_path, monkeyp
     (["--watchlist", "/no/such/file.txt"], "cannot read"),
     (["--tickers", " , "], "no symbols given"),
     (["--ticker", "TCS", "--tickers", "TCS"], "not allowed with"),
-    ([], "one of the arguments --ticker --tickers --watchlist is required"),
+    ([], "one of the arguments --ticker --tickers --watchlist --it-sector is required"),
     (["--ticker", "TCS", "--render", "--refresh-if-new-results"], "cannot be combined with --render"),
 ])
 def test_cli_usage_errors(argv, message, capsys, tmp_path):
