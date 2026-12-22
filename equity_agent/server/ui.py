@@ -477,7 +477,8 @@ function stopPoll() {
 
 async function pollJob(jobId, ticker, startedAt) {
   try {
-    const st = await apiFetch("/api/status/" + encodeURIComponent(jobId));
+    const res = await apiFetch("/api/status/" + encodeURIComponent(jobId));
+    const st = res.job || res;
     const status = st.status || "unknown";
     const elapsed = Math.round((Date.now() - startedAt) / 1000);
     $("jobMeta").textContent = "Ticker: " + ticker + " · Job: " + jobId + " · " + elapsed + "s elapsed";
@@ -532,8 +533,10 @@ async function startDraft() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ticker, refresh })
     });
-    const jobId = res.job_id;
-    if (res.status === "done") {
+    const job = res.job || res;
+    const jobId = job.job_id || job.id;
+    const status = job.status;
+    if (status === "done") {
       $("jobSpinner").classList.add("hidden");
       $("jobTitle").textContent = "Using recent cached report for " + ticker;
       $("generateBtn").disabled = false;
