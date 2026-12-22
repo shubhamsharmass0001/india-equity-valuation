@@ -193,7 +193,7 @@ def build_app(cfg: ServerConfig, service: Optional[ToolService] = None):
     service = service or ToolService(cfg)
     mcp = build_mcp(service, cfg)
     return BearerAuth(mcp.streamable_http_app(), cfg.token_set(), output_dir=cfg.output_dir,
-                      max_request_bytes=cfg.max_request_bytes), service
+                      max_request_bytes=cfg.max_request_bytes, service=service), service
 
 
 def parse_args(argv=None) -> argparse.Namespace:

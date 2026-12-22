@@ -3,7 +3,9 @@
 Every HTTP request must carry ``Authorization: Bearer <token>``; the check runs before anything else and uses a
 constant-time comparison (``security.TokenSet``). Two routes are answered here, the rest goes to the wrapped app:
 
+* ``GET /``, ``GET /ui``            no token; serves the self-contained web UI (no secrets embedded)
 * ``GET /healthz``                 no token; returns ``{"status": "ok"}`` only (for load balancers and Docker)
+* ``GET/POST /api/*``              token required; JSON API backing the web UI (``draft``, ``status``, ``summary``, ``reports``)
 * ``GET /files/<TICKER>/<key>``    token required; one of the ticker's output files (key or file name as listed by
                                    ``get_summary_and_files``), or ``/files/_batch/<key>`` for batch coverage files
                                    (``coverage_json``, ``coverage_excel``, ``coverage_pdf``), confined inside the
@@ -21,6 +23,7 @@ from typing import Optional
 
 from .security import SecurityError, TokenSet, normalise_ticker, token_workspace
 from .service import batch_file, output_file
+from .ui import UI_HTML
 
 current_token_id: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("equity_agent_token_id", default=None)
 SCOPE_KEY = "equity_agent.token_id"
@@ -53,6 +56,54 @@ async def _send_json(send, status: int, body: dict, headers=()) -> None:
     await send({"type": "http.response.body", "body": data})
 
 
+async def _send_html(send, status: int, html: str, head_only: bool = False) -> None:
+    data = html.encode("utf-8")
+    await send({"type": "http.response.start", "status": status,
+                "headers": [(b"content-type", b"text/html; charset=utf-8"),
+                            (b"content-length", str(len(data)).encode()),
+                            (b"cache-control", b"no-cache"),
+                            (b"x-content-type-options", b"nosniff")]})
+    await send({"type": "http.response.body", "body": b"" if head_only else data})
+
+
+async def _read_body_limited(receive, max_bytes: int) -> bytes:
+    chunks = []
+    total = 0
+    while True:
+        msg = await receive()
+        if msg.get("type") != "http.request":
+            break
+        chunk = msg.get("body") or b""
+        total += len(chunk)
+        if total > max_bytes:
+            raise _RequestTooLarge()
+        chunks.append(chunk)
+        if not msg.get("more_body"):
+            break
+    return b"".join(chunks)
+
+
+def _list_reports(output_dir, tid: str) -> list:
+    ws = token_workspace(output_dir, tid)
+    if not ws.exists():
+        return []
+    found = []
+    for p in ws.glob("*_summary.json"):
+        sym = p.name[:-len("_summary.json")].upper()
+        item = {"symbol": sym, "updated_at": int(p.stat().st_mtime * 1000)}
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                item["company_name"] = data.get("company_name") or data.get("company")
+                item["rating"] = data.get("rating") or data.get("recommendation")
+                item["target_price"] = data.get("target_price") or data.get("fair_value")
+        except Exception:
+            pass
+        found.append(item)
+    found.sort(key=lambda x: x["updated_at"], reverse=True)
+    return found
+
+
 def _header(scope, name: bytes) -> Optional[str]:
     for key, value in scope.get("headers") or ():
         if key.lower() == name:
@@ -72,11 +123,13 @@ def _resolve_download(output_dir, tid: str, sym: str, key_or_name: str):
 class BearerAuth:
     """ASGI middleware: bearer check, request-body cap, health route and the authenticated download route."""
 
-    def __init__(self, app, tokens: TokenSet, output_dir=None, max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES):
+    def __init__(self, app, tokens: TokenSet, output_dir=None, max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES,
+                 service=None):
         self.app = app
         self.tokens = tokens
         self.output_dir = output_dir
         self.max_request_bytes = int(max_request_bytes)
+        self.service = service
 
     async def __call__(self, scope, receive, send):
         kind = scope["type"]
@@ -87,7 +140,10 @@ class BearerAuth:
                 await send({"type": "websocket.close", "code": 1008})
             return None
         path = scope.get("path", "")
-        if path == "/healthz" and scope.get("method") in ("GET", "HEAD"):
+        method = scope.get("method")
+        if path in ("/", "/ui") and method in ("GET", "HEAD"):
+            return await _send_html(send, 200, UI_HTML, head_only=(method == "HEAD"))
+        if path == "/healthz" and method in ("GET", "HEAD"):
             return await _send_json(send, 200, {"status": "ok"})
         tid = self.tokens.identify_header(_header(scope, b"authorization"))
         if tid is None:
@@ -109,11 +165,49 @@ class BearerAuth:
         scope[SCOPE_KEY] = tid
         reset = current_token_id.set(tid)
         try:
+            if path.startswith("/api/") and self.service is not None:
+                return await self._api(scope, receive, send, tid)
             if path.startswith("/files/") and self.output_dir is not None:
                 return await self._download(scope, send, tid)
             return await self._forward_limited(scope, receive, send)
         finally:
             current_token_id.reset(reset)
+
+    async def _api(self, scope, receive, send, tid: str):
+        path = scope.get("path", "")
+        method = scope.get("method")
+        if path == "/api/reports" and method == "GET":
+            if self.output_dir is None:
+                return await _send_json(send, 200, {"ok": True, "reports": []})
+            reports = await asyncio.to_thread(_list_reports, self.output_dir, tid)
+            return await _send_json(send, 200, {"ok": True, "reports": reports})
+        if path == "/api/draft" and method == "POST":
+            try:
+                raw = await _read_body_limited(receive, self.max_request_bytes)
+            except _RequestTooLarge:
+                return await _send_json(send, 413, {"ok": False, "error": "request_too_large",
+                                                    "message": "Request body exceeds limit."})
+            try:
+                payload = json.loads(raw.decode("utf-8") or "{}")
+            except Exception:
+                return await _send_json(send, 400, {"ok": False, "error": "invalid_json",
+                                                    "message": "Body must be valid JSON."})
+            if not isinstance(payload, dict):
+                return await _send_json(send, 400, {"ok": False, "error": "invalid_json",
+                                                    "message": "Body must be a JSON object."})
+            ticker = payload.get("ticker", "")
+            refresh = bool(payload.get("refresh", False))
+            res = await asyncio.to_thread(self.service.start_draft, ticker, refresh=refresh, token_id=tid)
+            return await _send_json(send, 200 if res.get("ok") is not False else 400, res)
+        if path.startswith("/api/status/") and method == "GET":
+            job_id = path[len("/api/status/"):].strip()
+            res = await asyncio.to_thread(self.service.job_status, job_id, token_id=tid)
+            return await _send_json(send, 200 if res.get("ok") is not False else 404, res)
+        if path.startswith("/api/summary/") and method == "GET":
+            ticker = path[len("/api/summary/"):].strip()
+            res = await asyncio.to_thread(self.service.get_summary_and_files, ticker=ticker, token_id=tid)
+            return await _send_json(send, 200 if res.get("ok") is not False else 404, res)
+        return await _send_json(send, 404, {"ok": False, "error": "not_found", "message": "Unknown API route."})
 
     async def _forward_limited(self, scope, receive, send):
         received = 0

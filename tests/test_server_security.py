@@ -375,7 +375,7 @@ def out(tmp_path):
 
 def test_every_request_needs_the_token(out):
     app = lambda inner: BearerAuth(inner, TokenSet([TOKEN]), output_dir=out)  # noqa: E731
-    for path in ("/mcp", "/files/TCS/summary", "/", "/anything"):
+    for path in ("/mcp", "/files/TCS/summary", "/api/draft", "/api/reports", "/anything"):
         for token, scheme in ((None, "Bearer"), ("wrong-token-0123456789", "Bearer"), (TOKEN, "Basic"), ("", "Bearer")):
             status, headers, body, seen = _request(app, path, token, scheme=scheme)
             assert status == 401 and seen == {}, (path, token)  # the wrapped app is never reached
@@ -383,6 +383,16 @@ def test_every_request_needs_the_token(out):
             assert TOKEN.encode() not in body
     status, _, body, seen = _request(app, "/mcp", TOKEN, method="POST")
     assert (status, body) == (200, b"inner") and seen["token_id"] == token_id(TOKEN)
+
+
+def test_ui_route_needs_no_token_and_contains_no_secret(out):
+    app = lambda inner: BearerAuth(inner, TokenSet([TOKEN]), output_dir=out)  # noqa: E731
+    for path in ("/", "/ui"):
+        status, headers, body, seen = _request(app, path)
+        assert status == 200 and seen == {}
+        assert b"text/html" in headers[b"content-type"]
+        assert b"India Equity Valuation" in body
+        assert TOKEN.encode() not in body
 
 
 def test_health_route_needs_no_token_and_says_nothing(out):
