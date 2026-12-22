@@ -29,4 +29,4 @@ RUN pip install --no-cache-dir --no-deps -e . \
 ENV HOME=/home/app
 USER app
 EXPOSE 8765
-ENTRYPOINT ["python", "generate_equity_report.py"]
+ENTRYPOINT ["equity-agent-server"]
